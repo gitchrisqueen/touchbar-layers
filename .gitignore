@@ -15,6 +15,7 @@ raw/
 
 # Секреты на всякий случай
 *.token
+*.key
 .env
 .env.*
 auth.json

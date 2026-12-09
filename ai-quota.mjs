@@ -20,10 +20,18 @@ import {
   normalizeClaude, claudeStatuslineToUsage, normalizeCodex, normalizeCodexBar, renderTile,
 } from './lib/quota-core.mjs';
 import { SOURCES, parseSource, marketNeeds, parseSpot, parseFxRate, parseWeather, mergeField } from './lib/monitor-core.mjs';
+import { nextBackoff } from './lib/quota-core.mjs';
+import {
+  CLIPROXY_DEFAULTS, cliproxyNeeds, cliproxyBase, normalizeRecord, estimateCost, emptyLedger, addToLedger, pruneLedger,
+  buildView, normalizeAuthFiles,
+} from './lib/cliproxy-core.mjs';
 
 const CACHE_DIR = path.join(os.homedir(), 'Library/Caches/touchbar-layers');
 const CACHE_FILE = path.join(CACHE_DIR, 'quota.json');
 const MONITOR_FILE = path.join(CACHE_DIR, 'monitor.json');
+const CLIPROXY_FILE = path.join(CACHE_DIR, 'cliproxy.json');
+const CLIPROXY_LEDGER = path.join(CACHE_DIR, 'cliproxy-ledger.json');
+const SUPPORT_DIR = path.join(os.homedir(), 'Library/Application Support/touchbar-layers');
 const CLAUDE_STATUSLINE_FILE = path.join(CACHE_DIR, 'claude-statusline.json');
 const SETTINGS_FILE = new URL('./config/settings.json', import.meta.url);
 const PROFILES_FILE = new URL('./config/profiles.json', import.meta.url);
@@ -165,15 +173,32 @@ async function getJson(url) {
   } catch { return null; }
 }
 
+// Рабочая копия настроек и раскладки — в Application Support (её читает и приложение); иначе из репозитория.
+async function readSettings() {
+  for (const f of [path.join(SUPPORT_DIR, 'settings.json'), SETTINGS_FILE]) {
+    try { return JSON.parse(await fs.readFile(f, 'utf8')); } catch {}
+  }
+  return {};
+}
+async function readProfiles() {
+  for (const f of [path.join(SUPPORT_DIR, 'profiles.json'), PROFILES_FILE]) {
+    try { return JSON.parse(await fs.readFile(f, 'utf8')).profiles ?? []; } catch {}
+  }
+  return [];
+}
+
+async function writeJsonAtomic(file, data) {
+  await fs.mkdir(CACHE_DIR, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
+  await fs.rename(tmp, file);
+}
+
 async function collectMonitor() {
   const now = Date.now();
   let prev = {};
   try { prev = JSON.parse(await fs.readFile(MONITOR_FILE, 'utf8')); } catch {}
-  let settings = {};
-  // Рабочая копия настроек — в Application Support (её читает и приложение); иначе из репозитория.
-  for (const f of [path.join(os.homedir(), 'Library/Application Support/touchbar-layers/settings.json'), SETTINGS_FILE]) {
-    try { settings = JSON.parse(await fs.readFile(f, 'utf8')); break; } catch {}
-  }
+  const settings = await readSettings();
   // Место для погоды: автоопределение (location.json от приложения, если включено и свежее) или город из настроек.
   let w = settings.weather ?? {};
   if (settings.location?.auto) {
@@ -185,11 +210,7 @@ async function collectMonitor() {
     } catch {}
   }
   // Курсы: только те, что стоят плитками в раскладке пользователя (profiles.json).
-  let profiles = [];
-  for (const f of [path.join(os.homedir(), 'Library/Application Support/touchbar-layers/profiles.json'), PROFILES_FILE]) {
-    try { profiles = JSON.parse(await fs.readFile(f, 'utf8')).profiles ?? []; break; } catch {}
-  }
-  const need = marketNeeds(profiles);
+  const need = marketNeeds(await readProfiles());
   const [cryptoJ, fxJ, wJ] = await Promise.all([
     Promise.all(need.crypto.map((s) => getJson(SOURCES.crypto(s)))),
     Promise.all(need.fxBases.map((b) => getJson(SOURCES.fxBase(b)))),
@@ -218,6 +239,211 @@ async function collectMonitor() {
   return out;
 }
 
+// ---------- CLIProxyAPI: usage queue -> local ledger -> tile views ----------
+// Runs only when a cliproxy tile is in the layout. The queue is drained on every daemon tick (15 s):
+// the proxy keeps records for redis-usage-queue-retention-seconds only (60 s by default), and
+// reading them removes them.
+//
+// Storage: every drained page is appended at once to a journal (cliproxy-journal-<gen>.jsonl), so a
+// restart loses at most the page in flight. Every 5 minutes the journal is folded into the ledger
+// snapshot (cliproxy-ledger.json), which records the next generation; only then is the old journal
+// deleted. A journal whose generation the snapshot has passed is never replayed, so nothing is
+// counted twice. A lock file keeps a manual --once run and the daemon from working at the same time.
+//
+// The management key is read from a file (or TBL_CLIPROXY_KEY) and is never logged or cached.
+// After a rejected key, a ban or a disabled management API the collector backs off (5 min, doubling
+// to 1 h): CLIProxyAPI bans a client for 30 minutes after five failed key checks in a row. Other
+// errors (network, 5xx) are retried on the next tick, because waiting would let the proxy drop records.
+// The backoff is saved in cliproxy.json, so a restart (long press = launchctl kickstart) does not reset
+// it; saving a new key file (another mtime) clears it.
+const cpState = { loaded: false, backoffMs: 0, backoffUntil: 0, keyMtime: 0, lastFull: 0 };
+const QUEUE_PAGE = 200;
+const MAX_RESPONSE_BYTES = 8 << 20;
+const SNAPSHOT_EVERY_MS = 300_000;
+const BACKOFF_ERRORS = new Set(['unauthorized', 'banned', 'remote_off', 'rate_limited', 'not_found']);
+const CLIPROXY_LOCK = path.join(CACHE_DIR, 'cliproxy.lock');
+const journalFile = (gen) => path.join(CACHE_DIR, `cliproxy-journal-${gen}.jsonl`);
+// Read once and removed from the environment, so the codex and codexbar child processes never inherit it.
+const ENV_KEY = process.env.TBL_CLIPROXY_KEY?.trim() || null;
+delete process.env.TBL_CLIPROXY_KEY;
+
+const expandHome = (p) => (String(p).startsWith('~/') ? path.join(os.homedir(), String(p).slice(2)) : String(p));
+
+// The key file must be readable by its owner only (chmod 600), like an SSH key.
+async function cliproxyKey(cfg) {
+  if (ENV_KEY) return { key: ENV_KEY, mtime: 0 };
+  const file = expandHome(cfg.managementKeyFile);
+  try {
+    const st = await fs.stat(file);
+    if (st.mode & 0o077) return { key: null, mtime: st.mtimeMs, error: 'key_perms' };
+    return { key: (await fs.readFile(file, 'utf8')).trim() || null, mtime: st.mtimeMs };
+  } catch { return { key: null, mtime: 0 }; }
+}
+
+async function cliproxyGet(base, key, route) {
+  try {
+    const r = await fetch(base + route, {
+      headers: { Authorization: `Bearer ${key}`, 'User-Agent': 'touchbar-layers/0.1' },
+      signal: AbortSignal.timeout(10_000),
+      redirect: 'error',
+    });
+    if (r.status === 401 || r.status === 403) {
+      // CLIProxyAPI answers 403 for a ban and for remote access being off; the body says which.
+      const text = (await r.text().catch(() => '')).slice(0, 512).toLowerCase();
+      if (text.includes('banned')) return { error: 'banned' };
+      if (text.includes('remote management disabled')) return { error: 'remote_off' };
+      return { error: 'unauthorized' };
+    }
+    if (r.status === 404) return { error: 'not_found' };
+    if (r.status === 429) return { error: 'rate_limited' };
+    if (!r.ok) return { error: `http_${r.status}` };
+    if (Number(r.headers.get('content-length')) > MAX_RESPONSE_BYTES) return { error: 'too_large' };
+    const text = await r.text();
+    if (text.length > MAX_RESPONSE_BYTES) return { error: 'too_large' };
+    return { data: JSON.parse(text) };
+  } catch { return { error: 'unreachable' }; }
+}
+
+// O_EXCL lock with the owner's pid; a lock left by a dead process is taken over.
+async function withCliproxyLock(fn) {
+  await fs.mkdir(CACHE_DIR, { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const h = await fs.open(CLIPROXY_LOCK, 'wx', 0o600);
+      await h.writeFile(String(process.pid));
+      await h.close();
+      try { return await fn(); } finally { await fs.unlink(CLIPROXY_LOCK).catch(() => {}); }
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      const pid = Number(await fs.readFile(CLIPROXY_LOCK, 'utf8').catch(() => ''));
+      let alive = false;
+      try { if (pid > 0) { process.kill(pid, 0); alive = true; } } catch (k) { alive = k?.code === 'EPERM'; }
+      if (alive) return null;
+      await fs.unlink(CLIPROXY_LOCK).catch(() => {});
+    }
+  }
+  return null;
+}
+
+// Snapshot plus the journal of its generation. Journals of older generations are already folded in.
+async function loadLedger() {
+  let ledger = null;
+  try { ledger = JSON.parse(await fs.readFile(CLIPROXY_LEDGER, 'utf8')); } catch {}
+  if (ledger?.version !== 1 || !ledger.buckets || typeof ledger.buckets !== 'object') ledger = emptyLedger();
+  ledger.gen = Number.isInteger(ledger.gen) ? ledger.gen : 0;
+  for (const name of await fs.readdir(CACHE_DIR).catch(() => [])) {
+    const m = /^cliproxy-journal-(\d{1,12})\.jsonl$/.exec(name);
+    if (m && Number(m[1]) !== ledger.gen) await fs.unlink(path.join(CACHE_DIR, name)).catch(() => {});
+  }
+  let journalBytes = 0;
+  try {
+    const text = await fs.readFile(journalFile(ledger.gen), 'utf8');
+    journalBytes = text.length;
+    const recs = [];
+    for (const line of text.split('\n')) { try { if (line) recs.push(JSON.parse(line)); } catch {} }
+    addToLedger(ledger, recs);
+  } catch {}
+  return { ledger, journalBytes };
+}
+
+async function saveSnapshot(ledger, now, retainDays) {
+  const old = ledger.gen;
+  pruneLedger(ledger, now, retainDays);
+  ledger.gen = old + 1;
+  ledger.savedAt = now;
+  await writeJsonAtomic(CLIPROXY_LEDGER, ledger);
+  await fs.unlink(journalFile(old)).catch(() => {});
+}
+
+async function collectCliproxy({ full = true } = {}) {
+  const need = cliproxyNeeds(await readProfiles());
+  if (!need.enabled) return null;
+  return withCliproxyLock(() => collectCliproxyLocked(need, full));
+}
+
+async function collectCliproxyLocked(need, full) {
+  const user = (await readSettings()).cliproxy ?? {};
+  const cfg = { ...CLIPROXY_DEFAULTS, ...user, retainDays: Math.min(400, Math.max(1, Number(user.retainDays) || CLIPROXY_DEFAULTS.retainDays)) };
+  const now = Date.now();
+  let prev = {};
+  try { prev = JSON.parse(await fs.readFile(CLIPROXY_FILE, 'utf8')); } catch {}
+  const { ledger, journalBytes } = await loadLedger();
+  let accounts = prev.accounts ?? {};
+  let statsOff = prev.statsOff ?? false;
+  let error = null;
+  let contacted = false;
+  let added = 0;
+  if (!cpState.loaded) {
+    cpState.loaded = true;
+    cpState.backoffMs = Number(prev.backoff?.ms) || 0;
+    cpState.backoffUntil = Number(prev.backoff?.until) || 0;
+    cpState.keyMtime = Number(prev.backoff?.keyMtime) || 0;
+  }
+  const { key, mtime, error: keyError } = await cliproxyKey(cfg);
+  if (mtime !== cpState.keyMtime) { cpState.keyMtime = mtime; cpState.backoffMs = 0; cpState.backoffUntil = 0; }
+  const base = cliproxyBase(cfg);
+  if (!base) error = 'bad_url';
+  else if (!key) error = keyError ?? 'no_key';
+  else if (now < cpState.backoffUntil) error = prev.error ?? 'backoff';
+  else {
+    for (let page = 0; page < 50; page++) {
+      const r = await cliproxyGet(base, key, `/v0/management/usage-queue?count=${QUEUE_PAGE}`);
+      if (r.error) { error = r.error; break; }
+      contacted = true;
+      const recs = (Array.isArray(r.data) ? r.data : []).map((x) => normalizeRecord(x, now)).filter(Boolean);
+      for (const rec of recs) rec.cost = estimateCost(rec, cfg.pricing);
+      if (recs.length) {
+        await fs.appendFile(journalFile(ledger.gen), recs.map((x) => JSON.stringify(x)).join('\n') + '\n', { mode: 0o600 });
+        addToLedger(ledger, recs);
+        added += recs.length;
+      }
+      if (!Array.isArray(r.data) || r.data.length < QUEUE_PAGE) break;
+    }
+    if (contacted && (full || now - cpState.lastFull >= SNAPSHOT_EVERY_MS)) {
+      cpState.lastFull = now;
+      const a = await cliproxyGet(base, key, '/v0/management/auth-files');
+      if (a.data) accounts = normalizeAuthFiles(a.data);
+      // A key revoked between calls must back off here too, or each pass adds failed key checks.
+      const s = BACKOFF_ERRORS.has(a.error) ? a : await cliproxyGet(base, key, '/v0/management/usage-statistics-enabled');
+      const on = s.data?.['usage-statistics-enabled'];
+      if (typeof on === 'boolean') statsOff = !on;
+      error ??= [a.error, s.error].find((e) => BACKOFF_ERRORS.has(e)) ?? null;
+    }
+    if (BACKOFF_ERRORS.has(error)) {
+      cpState.backoffMs = nextBackoff(cpState.backoffMs);
+      cpState.backoffUntil = now + cpState.backoffMs;
+    } else if (!error) {
+      cpState.backoffMs = 0;
+      cpState.backoffUntil = 0;
+    }
+  }
+
+  const due = full || now - (Number(ledger.savedAt) || 0) >= SNAPSHOT_EVERY_MS || journalBytes > (4 << 20);
+  if (due && (added > 0 || journalBytes > 0 || !ledger.savedAt)) await saveSnapshot(ledger, now, cfg.retainDays);
+  else pruneLedger(ledger, now, cfg.retainDays);
+
+  const views = {};
+  for (const v of need.views) {
+    const [period, groupBy] = v.split(':');
+    views[v] = buildView(ledger, period, groupBy, now, accounts);
+  }
+  const iso = new Date(now).toISOString();
+  const out = {
+    version: 1,
+    fetchedAt: contacted ? iso : prev.fetchedAt ?? null,
+    error: error ?? (statsOff ? 'stats_off' : null),
+    errorAt: error ? iso : null,
+    statsOff,
+    evicted: ledger.evicted ?? 0,
+    backoff: { ms: cpState.backoffMs, until: cpState.backoffUntil, keyMtime: cpState.keyMtime },
+    accounts,
+    views,
+    updatedAt: iso,
+  };
+  await writeJsonAtomic(CLIPROXY_FILE, out);
+  return out;
+}
+
 // ---------- цикл ----------
 async function collect(args) {
   const now = Date.now();
@@ -242,6 +468,7 @@ async function collect(args) {
     })());
   }
   if (want('monitor')) tasks.push(collectMonitor().catch((e) => console.error('monitor failed:', e?.message)));
+  if (want('cliproxy')) tasks.push(collectCliproxy({ full: true }).catch((e) => console.error('cliproxy failed:', e?.message)));
   await Promise.all(tasks);
   cache.version = 1;
   cache.updatedAt = new Date(now).toISOString();
@@ -286,11 +513,18 @@ async function main() {
           seen = m;
           try { await collect({ ...args, only: 'claude' }); } catch (e) { console.error('claude refresh failed:', e?.message); }
         }
+        try { await collectCliproxy({ full: false }); } catch (e) { console.error('cliproxy refresh failed:', e?.message); }
       }
     }
   }
   const cache = await collect(args);
-  console.log(JSON.stringify(summary(cache), null, 2));
+  const out = summary(cache);
+  try {
+    const cp = JSON.parse(await fs.readFile(CLIPROXY_FILE, 'utf8'));
+    out.cliproxy = { error: cp.error, fetchedAt: cp.fetchedAt, views: Object.fromEntries(Object.entries(cp.views ?? {})
+      .map(([k, v]) => [k, `${v.total.requests} requests, ${v.total.tokens.total} tokens, cost ${v.total.costUsd ?? 'n/a'}`])) };
+  } catch {}
+  console.log(JSON.stringify(out, null, 2));
 }
 
 main().catch((e) => { console.error('fatal:', e?.message); process.exit(1); });

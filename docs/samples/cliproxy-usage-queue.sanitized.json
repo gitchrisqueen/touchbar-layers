@@ -1,0 +1,99 @@
+[
+  {
+    "timestamp": "2026-12-08T15:41:02Z",
+    "latency_ms": 5120,
+    "source": "user.one@example.com",
+    "auth_index": "0a1b2c3d4e5f6071",
+    "tokens": {
+      "input_tokens": 12,
+      "output_tokens": 840,
+      "reasoning_tokens": 0,
+      "cached_tokens": 48210,
+      "cache_read_tokens": 48210,
+      "cache_read_tokens_present": true,
+      "cache_creation_tokens": 1630,
+      "total_tokens": 50692
+    },
+    "failed": false,
+    "provider": "claude",
+    "model": "claude-sonnet-4-5",
+    "alias": "claude-sonnet-4-5",
+    "endpoint": "POST /v1/messages",
+    "auth_type": "oauth",
+    "api_key": "sk-local-example-aaaa",
+    "request_id": "00000000-0000-0000-0000-000000000001"
+  },
+  {
+    "timestamp": "2026-12-08T15:43:40Z",
+    "latency_ms": 9870,
+    "source": "user.two@example.com",
+    "auth_index": "8899aabbccddeeff",
+    "tokens": {
+      "input_tokens": 23000,
+      "output_tokens": 1900,
+      "reasoning_tokens": 1200,
+      "cached_tokens": 19968,
+      "cache_read_tokens": 0,
+      "cache_read_tokens_present": false,
+      "cache_creation_tokens": 0,
+      "total_tokens": 24900
+    },
+    "failed": false,
+    "provider": "codex",
+    "model": "gpt-5-codex",
+    "alias": "gpt-5-codex",
+    "endpoint": "POST /v1/responses",
+    "auth_type": "oauth",
+    "api_key": "sk-local-example-bbbb",
+    "request_id": "00000000-0000-0000-0000-000000000002"
+  },
+  {
+    "timestamp": "2026-12-08T15:44:05Z",
+    "latency_ms": 310,
+    "source": "user.three@example.com",
+    "auth_index": "1122334455667788",
+    "tokens": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "cached_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_read_tokens_present": false,
+      "cache_creation_tokens": 0,
+      "total_tokens": 0
+    },
+    "failed": true,
+    "provider": "gemini-cli",
+    "model": "gemini-2.5-pro",
+    "alias": "gemini-2.5-pro",
+    "endpoint": "POST /v1/chat/completions",
+    "auth_type": "oauth",
+    "api_key": "sk-local-example-aaaa",
+    "request_id": "00000000-0000-0000-0000-000000000003"
+  },
+  {
+    "timestamp": "2026-12-08T15:52:19Z",
+    "latency_ms": 2140,
+    "source": "or-key-example-cccc",
+    "auth_index": "99aa88bb77cc66dd",
+    "tokens": {
+      "input_tokens": 3200,
+      "output_tokens": 410,
+      "reasoning_tokens": 0,
+      "cached_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_read_tokens_present": false,
+      "cache_creation_tokens": 0,
+      "total_tokens": 3610
+    },
+    "failed": false,
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-chat",
+    "alias": "deepseek-chat",
+    "endpoint": "POST /v1/chat/completions",
+    "auth_type": "api_key",
+    "api_key": "sk-local-example-aaaa",
+    "request_id": "00000000-0000-0000-0000-000000000004",
+    "cost_details": { "cost": 0.00187 }
+  }
+]

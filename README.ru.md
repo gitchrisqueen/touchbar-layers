@@ -40,6 +40,8 @@ unzip -oq touchbar-layers.zip && cd touchbar-layers && ./scripts/install.sh
 
 Свои копии лежат в `~/Library/Application Support/touchbar-layers/`, обновления их не затирают. В `profiles.json` курсы задаются плитками `value`: `"source": "crypto:ETH"` (цена монеты в долларах), `"source": "fx:EUR/USD"` (любая пара валют). Приложения, которых нет на Маке, пропускаются. После правки переключите слой через Fn. Подробнее с примерами в английском README.
 
+Если вы ходите к моделям через [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), плитка `cliproxy` показывает расход токенов и примерную стоимость: всего или по аккаунтам, моделям, провайдерам и клиентским ключам, за период (`5h`, `today`, `7d` и др.). Нужны ключ управления в файле `cliproxy.key` (права `600`) и включённая статистика `usage-statistics-enabled` в прокси. Цены задаются в `settings.json` (USD за миллион токенов), встроенных цен нет. Настройка — в разделе «CLIProxyAPI usage and cost» английского README.
+
 ## Полный откат
 
 ```bash

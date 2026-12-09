@@ -137,7 +137,7 @@ Rollback restores your original Touch Bar and Fn settings (saved on first instal
 
 Your own copies live in `~/Library/Application Support/touchbar-layers/`. Updates never overwrite them (`install.sh --reset-profiles` restores the defaults). After editing, switch to another layer and back with <kbd>Fn</kbd> to apply; new market tiles get their first value within five minutes.
 
-**`profiles.json`** lists the layers and the tiles on each. Tile types: `quota`, `appIcon`, `value`, `clock`, `vpn`, `disk`, `battery`, `weatherIcon`, `flexibleSpace`, `text`. Every tile can have `onTap` and `onLongPress` actions (`launchApp`, `openURL`, `refreshQuota`, `switchProfile`).
+**`profiles.json`** lists the layers and the tiles on each. Tile types: `quota`, `cliproxy` (see below), `appIcon`, `value`, `clock`, `vpn`, `disk`, `battery`, `weatherIcon`, `flexibleSpace`, `text`. Every tile can have `onTap` and `onLongPress` actions (`launchApp`, `openURL`, `refreshQuota`, `switchProfile`).
 
 Rates and prices are `value` tiles. Put any pair in `source`:
 
@@ -154,6 +154,59 @@ Rates and prices are `value` tiles. Put any pair in `source`:
 
 **`settings.json`** controls weather: `"location": {"auto": true}` to follow your Mac's location, or `"auto": false` with a fixed `"weather": {"name": "Berlin", "lat": 52.52, "lon": 13.41}`.
 
+### CLIProxyAPI usage and cost (optional)
+
+If you route your AI tools through [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), a `cliproxy` tile shows how many tokens went through it, and an estimated cost. You can show one total, or one row per account (OAuth login or API key the proxy uses), model, provider or client key. Nothing changes until you add a `cliproxy` tile to a layer.
+
+```json
+{ "type": "cliproxy", "label": "Today", "period": "today", "groupBy": "total", "show": ["tokens", "cost", "requests"] },
+{ "type": "cliproxy", "label": "5h", "period": "5h", "groupBy": "account", "limit": 3 }
+```
+
+| Field | Values | Default |
+|---|---|---|
+| `period` | `1h`, `5h`, `24h`, `today`, `7d`, `30d`, `month`, `all` (everything kept: `retainDays`, 35 by default) | `today` |
+| `groupBy` | `total`, `account`, `model`, `provider`, `key` (the client API key used to call the proxy) | `total` |
+| `match` | keep only rows whose name contains this text, e.g. one account | none |
+| `limit` | rows shown, largest first | `3` |
+| `show` | any of `tokens`, `cost`, `requests` | `tokens`, `cost` |
+
+A row reads `● work 1.2M $3.40`. The dot is the account state the proxy reports: green ready, orange cooling down after a limit, red error, grey disabled. `+` after a cost means some requests had no price. Numbers older than 10 minutes turn grey with `~`. When there is no data, or the data is old and the collector knows why, the tile shows the reason: `no key`, `key?` (key rejected), `chmod 600` (key file readable by others), `bad URL`, `offline`, `stats off`, `API off` (management API disabled), `remote off` (the proxy refuses remote management) or `banned` (too many failed key checks; the collector waits before trying again).
+
+**Set up the proxy** (in its `config.yaml`):
+
+1. Set a management key: `management.secret-key` (`remote-management.secret-key` in older configs). The management API is off without one. If the proxy runs on another machine, also set `allow-remote: true` in the same section.
+2. Turn on usage statistics: `observability.usage.usage-statistics-enabled: true` (top-level `usage-statistics-enabled` in older configs).
+3. Optional: raise `observability.usage.redis-usage-queue-retention-seconds` (default 60, max 3600) so no usage is lost while the Mac sleeps or the collector restarts.
+
+**Set up TouchBar Layers:** save the management key in a file only you can read. This command asks for the key, so it stays out of your shell history and is never shown on screen:
+
+```bash
+(umask 077; read -rs -p 'CLIProxyAPI management key: ' K && printf '%s' "$K" > ~/Library/Application\ Support/touchbar-layers/cliproxy.key); echo
+```
+
+The collector refuses a key file that other users can read (the tile says `chmod 600`). Then point `settings.json` at the proxy if it is not on `http://127.0.0.1:8317`. Plain `http` is accepted only for this Mac (`127.0.0.1`, `localhost`, `::1`), because the key would cross the network unencrypted; use `https` for a proxy on another machine, or set `"allowInsecureHttp": true` if you accept that risk on a network you trust.
+
+```json
+"cliproxy": {
+  "baseUrl": "http://127.0.0.1:8317",
+  "managementKeyFile": "~/Library/Application Support/touchbar-layers/cliproxy.key",
+  "retainDays": 35,
+  "pricing": {
+    "claude-sonnet-*": { "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75 },
+    "gpt-5*":          { "input": 1.25, "output": 10, "cacheRead": 0.125 }
+  }
+}
+```
+
+**How it works.** CLIProxyAPI publishes one usage record per request on `GET /v0/management/usage-queue`. Reading the queue removes the records, and the proxy keeps them for only `redis-usage-queue-retention-seconds`. So the collector drains the queue every 15 seconds. It appends each page at once to a journal, and every 5 minutes folds the journal into a ledger of 15-minute totals (`~/Library/Caches/touchbar-layers/cliproxy-ledger.json`, kept for `retainDays`, 1 to 400). A restart therefore loses at most the page being read, and nothing is counted twice. Periods longer than `retainDays` show only what is kept. Every 5 minutes it also reads `/v0/management/auth-files` for account names and states. Rolling periods (`5h`, `24h`, …) are accurate to one 15-minute bucket; `today` and `month` follow your Mac's time zone. The ledger starts empty: usage from before the tile was added is not shown.
+
+**Cost is an estimate.** It is tokens × the `pricing` you set, in USD per million tokens. Each model is matched by exact name first, then by the longest pattern with `*`. `cacheRead` and `cacheWrite` default to the `input` price. If the upstream reports its own cost (OpenRouter does), that cost is used instead. Models without a price show no cost. No prices are built in, and the example values above may be out of date, so copy current prices from your provider. A request is priced when it is recorded, so a later price change does not reprice the past. On a subscription login (Claude or ChatGPT through the proxy), the cost is what the same tokens would cost at API prices, not what you pay.
+
+**One reader per queue.** Each record reaches only one client. If another tool also drains `usage-queue`, each one sees only part of the usage. While a client is subscribed to the proxy's Redis-compatible usage stream, records go to that subscriber and none reach the queue.
+
+**The management key is powerful.** It can read and change the proxy's whole configuration, so keep it in the key file only (not in a LaunchAgent plist, which other users can read). If it leaks, change `secret-key` in the proxy and save the new key with the command above; the collector notices the new file at once.
+
 ## Privacy and costs, honestly
 
 - **Keychain is never touched.** Earlier designs read the Claude OAuth token; this project deliberately does not.
@@ -161,7 +214,8 @@ Rates and prices are `value` tiles. Put any pair in `source`:
 - **Only official endpoints and local CLIs** for Codex and Claude.
 - **Weather needs a location.** With automatic location on (the default), your coordinates rounded to 0.1° are sent to Open‑Meteo; with it off, the coordinates of the city in `settings.json` are sent. Remove the weather tiles to send none. Market data requests (Coinbase, open.er-api.com) contain no personal data.
 - **Claude checks run only when the status line is ours.** If your Claude Code already has its own status line, the installer leaves it alone and does not start the background checks, so no limit is spent for nothing.
-- Caches are written with mode `0600` and contain only percentages, reset times and public prices.
+- **CLIProxyAPI stays local and off by default.** Only when a `cliproxy` tile is in your layout does the collector call your proxy, at the address you set. It sends the management key (use `https` if the proxy is on another machine) and never logs or caches it. The ledger keeps token counts per account, model and client key. Client keys are stored as a short hash with their last 4 characters; accounts without an e-mail (upstream API keys) as `…` and their last 4 characters. Account names (the proxy's label, e-mail or file name) are cut to the part before `@` wherever an e-mail appears, so full addresses are not stored or shown.
+- Caches are written with mode `0600` and contain only percentages, reset times, public prices and, with a `cliproxy` tile, token totals.
 
 ## Caveats
 
@@ -183,7 +237,7 @@ Project layout:
 
 ```
 app/Sources/        Swift app: private Touch Bar wrapper, layers, tiles
-ai-quota.mjs        collector daemon (Codex, Claude status line file, market data, weather)
+ai-quota.mjs        collector daemon (Codex, Claude status line file, CLIProxyAPI usage, market data, weather)
 lib/                pure functions, covered by tests
 scripts/            install, uninstall, Quick Action generator, Claude probe and status line
 config/             default profiles and settings

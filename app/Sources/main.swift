@@ -55,6 +55,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     var statusItem: NSStatusItem?
     var notifyToken: Int32 = 0
     var quotaViews: [QuotaView] = []
+    var proxyViews: [ProxyView] = []
     var valueViews: [ValueView] = []
     var clockViews: [ClockView] = []
     var vpnViews: [VPNView] = []
@@ -153,7 +154,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
 
     func apply() {
         if let old = bar { PrivateTB.dismiss(old); bar = nil }
-        quotaViews = []; valueViews = []; clockViews = []; vpnViews = []; batteryViews = []; diskViews = []; weatherIcons = []
+        quotaViews = []; proxyViews = []; valueViews = []; clockViews = []; vpnViews = []; batteryViews = []; diskViews = []; weatherIcons = []
         updateStatusMenu()
         let p = profile(active)
         setSystemMode(p?.native == true ? (p?.systemMode ?? "app") : "app")
@@ -204,6 +205,11 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             qv.update(QuotaLogic.load())
             quotaViews.append(qv)
             content = qv
+        case "cliproxy":
+            let pv = ProxyView(cfg: cfg)
+            pv.update(ProxyLogic.load())
+            proxyViews.append(pv)
+            content = pv
         case "value":
             let v = ValueView(label: cfg.label ?? "", source: cfg.source ?? "", format: cfg.format ?? "rate")
             v.update(MonitorData.load())
@@ -234,6 +240,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     // MARK: данные лимитов
 
     func refreshQuota() {
+        if !proxyViews.isEmpty {
+            let proxy = ProxyLogic.load()
+            proxyViews.forEach { $0.update(proxy) }
+        }
         guard !quotaViews.isEmpty else { return }
         let cache = QuotaLogic.load()
         quotaViews.forEach { $0.update(cache) }
