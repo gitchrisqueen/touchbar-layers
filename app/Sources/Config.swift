@@ -19,6 +19,11 @@ struct ItemConfig: Decodable {
     let label: String?        // для value: подпись
     let source: String?       // для value: ключ в monitor.json (btcUsd, usdRub, usdThb, tempC)
     let format: String?       // для value: btc | rate | temp
+    let period: String?       // for cliproxy: 1h | 5h | 24h | today | 7d | 30d | month | all
+    let groupBy: String?      // for cliproxy: total | account | model | provider | key
+    let match: String?        // for cliproxy: keep only rows whose name contains this text
+    let limit: Int?           // for cliproxy: at most this many rows (default 3)
+    let show: [String]?       // for cliproxy: tokens | cost | requests (default tokens, cost)
     let onTap: ActionConfig?
     let onLongPress: ActionConfig?
 }
