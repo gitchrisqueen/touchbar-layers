@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   cliproxyNeeds, viewKey, maskLabel, normalizeRecord, billableTokens, priceFor, estimateCost,
-  emptyLedger, addToLedger, pruneLedger, periodStart, buildView, normalizeAuthFiles, authStatus,
+  emptyLedger, addToLedger, pruneLedger, periodStart, buildView, normalizeAuthFiles, authStatus, claudeQuotaFromAuthFiles,
   formatTokens, formatCost, shortHash, cliproxyBase, globMatch, MAX_TOKENS, MAX_COST_USD, MAX_BUCKETS,
 } from '../lib/cliproxy-core.mjs';
 
@@ -264,4 +264,38 @@ test('formatting for the Touch Bar', () => {
   assert.equal(formatCost(99.999), '$100');
   assert.equal(formatCost(1520), '$1.5K');
   assert.equal(formatCost(null), '—');
+});
+
+test('claude limits come from the proxy quota headers', () => {
+  const sig = (o) => ({ observed_at: new Date(NOW - 60_000).toISOString(), signals: o });
+  const reset7 = Math.floor(NOW / 1000) + 3 * 86400;
+  const reset5 = Math.floor(NOW / 1000) + 3600;
+  const files = [
+    { provider: 'codex', quota: sig({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '0.99', 'Anthropic-Ratelimit-Unified-7d-Reset': String(reset7) }) },
+    { provider: 'claude', quota: sig({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '0.39', 'Anthropic-Ratelimit-Unified-7d-Reset': String(reset7) }),
+      model_quotas: { 'claude-x': sig({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '0.91', 'Anthropic-Ratelimit-Unified-7d-Reset': String(reset7) }) } },
+  ];
+  const q = claudeQuotaFromAuthFiles({ files }, NOW);
+  assert.deepEqual(q.rate_limits, { seven_day: { used_percentage: 39, resets_at: reset7 } });
+  assert.equal(q.observedAt, new Date(NOW - 60_000).toISOString());
+  // second account: the fullest window wins; a 5h window is read when present
+  files.push({ provider: 'claude', quota: sig({
+    'anthropic-ratelimit-unified-7d-utilization': '0.5', 'anthropic-ratelimit-unified-7d-reset': String(reset7),
+    'anthropic-ratelimit-unified-5h-utilization': '1.7', 'anthropic-ratelimit-unified-5h-reset': String(reset5) }) });
+  const q2 = claudeQuotaFromAuthFiles({ files }, NOW);
+  assert.deepEqual(q2.rate_limits, { seven_day: { used_percentage: 50, resets_at: reset7 }, five_hour: { used_percentage: 100, resets_at: reset5 } });
+});
+
+test('claude proxy limits: stale, reset, hostile and missing input give null', () => {
+  const past = Math.floor(NOW / 1000) - 10;
+  const mk = (signals, observed_at = new Date(NOW).toISOString()) => ({ files: [{ provider: 'claude', quota: { observed_at, signals } }] });
+  assert.equal(claudeQuotaFromAuthFiles(mk({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '0.4', 'Anthropic-Ratelimit-Unified-7d-Reset': String(past) }), NOW), null);
+  assert.equal(claudeQuotaFromAuthFiles(mk({ 'Anthropic-Ratelimit-Unified-7d-Utilization': 'abc' }), NOW), null);
+  assert.equal(claudeQuotaFromAuthFiles(mk({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '-1' }), NOW), null);
+  assert.equal(claudeQuotaFromAuthFiles(mk({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '' }), NOW), null);
+  assert.equal(claudeQuotaFromAuthFiles(mk({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '0.4' }, 'not a date'), NOW), null);
+  assert.equal(claudeQuotaFromAuthFiles({ files: [{ provider: 'claude' }, null] }, NOW), null);
+  assert.equal(claudeQuotaFromAuthFiles(null, NOW), null);
+  // no reset header: kept, with resets_at null
+  assert.deepEqual(claudeQuotaFromAuthFiles(mk({ 'Anthropic-Ratelimit-Unified-7d-Utilization': '0.4' }), NOW).rate_limits, { seven_day: { used_percentage: 40, resets_at: null } });
 });

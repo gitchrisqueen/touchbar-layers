@@ -23,7 +23,7 @@ import { SOURCES, parseSource, marketNeeds, parseSpot, parseFxRate, parseWeather
 import { nextBackoff } from './lib/quota-core.mjs';
 import {
   CLIPROXY_DEFAULTS, cliproxyNeeds, cliproxyBase, normalizeRecord, estimateCost, emptyLedger, addToLedger, pruneLedger,
-  buildView, normalizeAuthFiles,
+  buildView, normalizeAuthFiles, claudeQuotaFromAuthFiles,
 } from './lib/cliproxy-core.mjs';
 
 const CACHE_DIR = path.join(os.homedir(), 'Library/Caches/touchbar-layers');
@@ -103,10 +103,20 @@ async function which(name) {
 // Файл пишет scripts/claude-statusline.mjs, когда Claude Code обновляет строку состояния.
 async function fetchClaudeStatusline() {
   let d;
-  try { d = JSON.parse(await fs.readFile(CLAUDE_STATUSLINE_FILE, 'utf8')); } catch { return { ok: false, error: 'no_statusline_yet', source: 'statusline' }; }
+  try { d = JSON.parse(await fs.readFile(CLAUDE_STATUSLINE_FILE, 'utf8')); } catch { return (await fetchClaudeProxy()) ?? { ok: false, error: 'no_statusline_yet', source: 'statusline' }; }
   const { windows } = normalizeClaude(claudeStatuslineToUsage(d.rate_limits));
-  if (!windows.length) return { ok: false, error: 'no_windows', source: 'statusline' };
+  if (!windows.length) return (await fetchClaudeProxy()) ?? { ok: false, error: 'no_windows', source: 'statusline' };
   return { ok: true, windows, source: 'statusline', fetchedAt: d.capturedAt };
+}
+// Fallback when Claude Code reports no limits (for example it runs through CLIProxyAPI): the limits
+// the proxy saw in Anthropic's response headers, saved by collectCliproxy in cliproxy.json.
+async function fetchClaudeProxy() {
+  let q;
+  try { q = JSON.parse(await fs.readFile(CLIPROXY_FILE, 'utf8')).claudeQuota; } catch { return null; }
+  if (!q?.rate_limits) return null;
+  const { windows } = normalizeClaude(claudeStatuslineToUsage(q.rate_limits));
+  if (!windows.length) return null;
+  return { ok: true, windows, source: 'cliproxy', fetchedAt: q.observedAt };
 }
 async function statuslineMtime() {
   try { return (await fs.stat(CLAUDE_STATUSLINE_FILE)).mtimeMs; } catch { return 0; }
@@ -369,6 +379,7 @@ async function collectCliproxyLocked(need, full) {
   try { prev = JSON.parse(await fs.readFile(CLIPROXY_FILE, 'utf8')); } catch {}
   const { ledger, journalBytes } = await loadLedger();
   let accounts = prev.accounts ?? {};
+  let claudeQuota = prev.claudeQuota ?? null;
   let statsOff = prev.statsOff ?? false;
   let error = null;
   let contacted = false;
@@ -402,7 +413,7 @@ async function collectCliproxyLocked(need, full) {
     if (contacted && (full || now - cpState.lastFull >= SNAPSHOT_EVERY_MS)) {
       cpState.lastFull = now;
       const a = await cliproxyGet(base, key, '/v0/management/auth-files');
-      if (a.data) accounts = normalizeAuthFiles(a.data);
+      if (a.data) { accounts = normalizeAuthFiles(a.data); claudeQuota = claudeQuotaFromAuthFiles(a.data, now); }
       // A key revoked between calls must back off here too, or each pass adds failed key checks.
       const s = BACKOFF_ERRORS.has(a.error) ? a : await cliproxyGet(base, key, '/v0/management/usage-statistics-enabled');
       const on = s.data?.['usage-statistics-enabled'];
@@ -437,6 +448,7 @@ async function collectCliproxyLocked(need, full) {
     evicted: ledger.evicted ?? 0,
     backoff: { ms: cpState.backoffMs, until: cpState.backoffUntil, keyMtime: cpState.keyMtime },
     accounts,
+    claudeQuota,
     views,
     updatedAt: iso,
   };
@@ -452,8 +464,11 @@ async function collect(args) {
   const want = (p) => !args.only || args.only === p;
 
   const tasks = [];
+  // The proxy pass runs first: the Claude tile can fall back to the limits it saves.
+  const cpTask = want('cliproxy') ? collectCliproxy({ full: true }).catch((e) => console.error('cliproxy failed:', e?.message)) : null;
   if (want('claude')) {
     tasks.push((async () => {
+      await cpTask;
       if (args.claudeSource === 'statusline') {
         cache.providers.claude = merge(cache.providers.claude, await fetchClaudeStatusline(), now);
       } else if (args.claudeSource === 'codexbar') {
@@ -468,7 +483,7 @@ async function collect(args) {
     })());
   }
   if (want('monitor')) tasks.push(collectMonitor().catch((e) => console.error('monitor failed:', e?.message)));
-  if (want('cliproxy')) tasks.push(collectCliproxy({ full: true }).catch((e) => console.error('cliproxy failed:', e?.message)));
+  if (cpTask) tasks.push(cpTask);
   await Promise.all(tasks);
   cache.version = 1;
   cache.updatedAt = new Date(now).toISOString();

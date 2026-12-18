@@ -173,6 +173,8 @@ If you route your AI tools through [CLIProxyAPI](https://github.com/router-for-m
 
 A row reads `● work 1.2M $3.40`. The dot is the account state the proxy reports: green ready, orange cooling down after a limit, red error, grey disabled. `+` after a cost means some requests had no price. Numbers older than 10 minutes turn grey with `~`. When there is no data, or the data is old and the collector knows why, the tile shows the reason: `no key`, `key?` (key rejected), `chmod 600` (key file readable by others), `bad URL`, `offline`, `stats off`, `API off` (management API disabled), `remote off` (the proxy refuses remote management) or `banned` (too many failed key checks; the collector waits before trying again).
 
+**Claude limits through the proxy.** When Claude Code reports no limits (for example it runs through CLIProxyAPI, or the status line is not set up), the Claude tile falls back to the limits the proxy saw in Anthropic's rate-limit response headers. The collector reads them from `auth-files` every 5 minutes, so this needs a `cliproxy` tile and a working key. It shows the weekly window, and the 5-hour window when Anthropic sends it. With several Claude accounts the fullest window is shown. Limits from the Claude Code status line win when they exist.
+
 **Set up the proxy** (in its `config.yaml`):
 
 1. Set a management key: `management.secret-key` (`remote-management.secret-key` in older configs). The management API is off without one. If the proxy runs on another machine, also set `allow-remote: true` in the same section.
